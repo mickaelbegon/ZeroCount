@@ -1,0 +1,4 @@
+# Ignorer tout le contenu du dossier de données
+data_csv/*
+# …mais garder un placeholder pour versionner le dossier vide
+!data_csv/.gitkeep
