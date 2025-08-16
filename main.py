@@ -31,7 +31,7 @@ KEEP_END   = time(23, 0)
 # DEBUG
 DEBUG_ENABLED  = True
 DEBUG_MAX_PLOTS = 6
-VERBOSE_INFO    = False  # passe à True pour voir le header/délimiteur détectés par fichier
+VERBOSE_INFO    = True  # passe à True pour voir le header/délimiteur détectés par fichier
 
 if __name__ == "__main__":
     run_batch(
