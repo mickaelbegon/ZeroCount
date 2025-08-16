@@ -2,3 +2,7 @@
 data_csv/*
 # …mais garder un placeholder pour versionner le dossier vide
 !data_csv/.gitkeep
+
+# Sorties du pipeline
+out_accel/**
+!out_accel/.gitkeep
