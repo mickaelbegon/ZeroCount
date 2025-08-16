@@ -15,8 +15,13 @@ def plot_debug_day(day_df: pd.DataFrame,
     os.makedirs(out_dir, exist_ok=True)
     t = pd.to_datetime(day_df["dt"])
     y = day_df["axis1"].astype(float).to_numpy()
-    codes = intens_codes.copy()
+
+    # sécurité: clamp des codes hors plage
+    codes = intens_codes.astype(int).copy()
     codes[nonwear_mask] = 0
+    codes[codes < 0] = 0
+    codes[codes > 4] = 4
+
 
     fig, ax = plt.subplots(figsize=(12, 4.5))
     ax.plot(t, y, linewidth=1.0, label="Axis1")

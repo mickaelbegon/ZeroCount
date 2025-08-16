@@ -4,6 +4,9 @@ import os
 import pandas as pd
 import numpy as np
 from typing import Tuple, Optional, List
+import warnings
+
+ENCODINGS = ["utf-8", "utf-8-sig", "latin-1", "cp1252", "utf-16", "utf-16le", "utf-16be"]
 
 # ---------- alias & regex ----------
 AXIS1_ALIASES = [
@@ -44,14 +47,28 @@ def detect_epoch_seconds(path: str, header_idx: int) -> int:
     return max(1, epoch_s)
 
 def _guess_timestamp_col(df: pd.DataFrame) -> Optional[str]:
+    """
+    Retourne une colonne 'timestamp' si:
+      - nom proche d'un alias timestamp (pas un alias 'date' seule)
+      - ET les valeurs contiennent des heures (au moins un ':').
+    """
     for c in df.columns:
         lc = _normalize_name(c)
-        if lc in TS_ALIASES:
-            return c
-    # sinon, heuristique de parsing
+        if lc in TS_ALIASES and lc not in DATE_ALIASES:
+            s = df[c].astype(str).head(50)
+            if s.str.contains(":").any():
+                return c
+    # Heuristique par parsing (on évite le warning en le masquant ici)
     for c in df.columns:
+        lc = _normalize_name(c)
+        if lc in DATE_ALIASES:
+            continue
         s = df[c].astype(str).head(50)
-        parsed = pd.to_datetime(s, errors="coerce")
+        if not s.str.contains(r":").any():
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            parsed = pd.to_datetime(s, errors="coerce")
         if parsed.notna().mean() >= 0.8 and parsed.notna().sum() >= 5:
             return c
     return None
@@ -77,21 +94,27 @@ def _guess_date_time_cols(df: pd.DataFrame) -> Tuple[Optional[str], Optional[str
                 time_col = c; break
     return date_col, time_col
 
+
 def _build_dt(df: pd.DataFrame, date_col: Optional[str], time_col: Optional[str], ts_col: Optional[str]) -> pd.Series:
-    if ts_col is not None:
-        # essais rapides, sinon heuristique
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
-            dt = pd.to_datetime(df[ts_col].astype(str), format=fmt, errors="ignore")
-            if dt.dtype.kind == 'M' and dt.notna().any():
-                return dt
-        return pd.to_datetime(df[ts_col].astype(str), errors="coerce")
+    # Priorité à Date+Time s'ils existent (évite d'écraser l'heure si 'Date' est pris pour un timestamp)
     if date_col is not None and time_col is not None:
         cat = (df[date_col].astype(str) + " " + df[time_col].astype(str))
         for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
-            dt = pd.to_datetime(cat, format=fmt, errors="ignore")
-            if dt.dtype.kind == 'M' and dt.notna().any():
-                return dt
+            try:
+                return pd.to_datetime(cat, format=fmt)
+            except Exception:
+                pass
         return pd.to_datetime(cat, errors="coerce")
+
+    if ts_col is not None:
+        s = df[ts_col].astype(str)
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
+            try:
+                return pd.to_datetime(s, format=fmt)
+            except Exception:
+                pass
+        return pd.to_datetime(s, errors="coerce")
+
     return pd.Series(pd.NaT, index=df.index)
 
 def _find_axis1_col(df: pd.DataFrame) -> Optional[str]:
@@ -133,53 +156,110 @@ def _sniff_delimiters(path: str) -> List[str]:
     return cand
 
 def _try_read_csv(path: str, skiprows: int, delimiter: str, nrows: Optional[int] = None) -> Optional[pd.DataFrame]:
-    # IMPORTANT: pas de low_memory avec engine='python'
-    try:
-        return pd.read_csv(
-            path, skiprows=skiprows, header=0, delimiter=delimiter,
-            nrows=nrows, quoting=csv.QUOTE_MINIMAL, engine="python", on_bad_lines="skip"
-        )
-    except Exception:
+    # Essaie plusieurs encodages et deux moteurs
+    for enc in ENCODINGS:
         try:
-            # 2e essai avec moteur par défaut (C) sans engine explicite
             return pd.read_csv(
                 path, skiprows=skiprows, header=0, delimiter=delimiter,
-                nrows=nrows, quoting=csv.QUOTE_MINIMAL, on_bad_lines="skip"
+                nrows=nrows, quoting=csv.QUOTE_MINIMAL, engine="python",
+                on_bad_lines="skip", encoding=enc
             )
         except Exception:
-            return None
+            try:
+                return pd.read_csv(
+                    path, skiprows=skiprows, header=0, delimiter=delimiter,
+                    nrows=nrows, quoting=csv.QUOTE_MINIMAL, on_bad_lines="skip",
+                    encoding=enc
+                )
+            except Exception:
+                continue
+    return None
 
 def _try_read_no_header(path: str, delimiter: str, nrows: Optional[int] = None) -> Optional[pd.DataFrame]:
-    try:
-        return pd.read_csv(
-            path, header=None, delimiter=delimiter, nrows=nrows,
-            engine="python", quoting=csv.QUOTE_MINIMAL, on_bad_lines="skip"
-        )
-    except Exception:
+    for enc in ENCODINGS:
         try:
             return pd.read_csv(
                 path, header=None, delimiter=delimiter, nrows=nrows,
-                quoting=csv.QUOTE_MINIMAL, on_bad_lines="skip"
+                engine="python", quoting=csv.QUOTE_MINIMAL, on_bad_lines="skip",
+                encoding=enc
             )
         except Exception:
-            return None
+            try:
+                return pd.read_csv(
+                    path, header=None, delimiter=delimiter, nrows=nrows,
+                    quoting=csv.QUOTE_MINIMAL, on_bad_lines="skip", encoding=enc
+                )
+            except Exception:
+                continue
+    return None
+
 
 def read_actigraph_datatable(path: str, max_scan_lines: int = 200, verbose_info: bool = False) -> tuple[pd.DataFrame, int]:
     """
     Essaie chaque ligne 0..max_scan_lines comme entête avec délimiteurs sniffés.
-    Si rien ne marche, fallback sans entête (header=None) + détection par contenu.
+    Fast-path ActiGraph pour "Date, Time, Axis1".
+    Fallback sans entête si nécessaire.
     Retourne (df[['dt','axis1']], epoch_seconds).
     """
     # pré-lecture pour epoch et entête
     lines_head = []
-    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-        for i, line in enumerate(f):
-            if i > max_scan_lines: break
-            lines_head.append(line.rstrip("\n"))
+    chosen_encoding = None
+    for enc in ENCODINGS:
+        try:
+            with open(path, 'r', encoding=enc, errors='strict') as f:
+                lines_head = []
+                for i, line in enumerate(f):
+                    if i > max_scan_lines: break
+                    lines_head.append(line.rstrip("\n"))
+            chosen_encoding = enc
+            break
+        except Exception:
+            continue
+    if chosen_encoding is None:
+        # dernier recours: lecture permissive
+        with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+            for i, line in enumerate(f):
+                if i > max_scan_lines: break
+                lines_head.append(line.rstrip("\n"))
+        chosen_encoding = 'utf-8'
 
     delims = _sniff_delimiters(path)
 
-    # 1) boucle entête + délimiteur
+    # ---- FAST-PATH: ligne "Date, Time, Axis1" explicite ----
+    fast_header_idx = None
+    fast_delim = None
+    for i, line in enumerate(lines_head):
+        m = re.match(r'^\s*"?Date"?\s*([,;\t])\s*"?Time"?\s*\1.*?(Axis\s*1|Axis_?1|Axis1)\b', line, flags=re.IGNORECASE)
+        if m:
+            fast_header_idx = i
+            fast_delim = m.group(1)
+            break
+    if fast_header_idx is not None:
+        for delim in [fast_delim] + [d for d in delims if d != fast_delim]:
+            df = _try_read_csv(path, fast_header_idx, delim, nrows=None)
+            if df is not None and df.shape[1] >= 2:
+                df.columns = [c.strip() for c in df.columns]
+                # préférer Date+Time si présents
+                ts_col = _guess_timestamp_col(df)
+                d_col, t_col = _guess_date_time_cols(df)
+                if d_col is not None and t_col is not None:
+                    ts_col = None  # ne pas traiter 'Date' comme un timestamp unique
+                dt = _build_dt(df, d_col, t_col, ts_col)
+                keep = dt.notna()
+                if keep.sum() > 0:
+                    ax_col = _find_axis1_col(df)
+                    if ax_col is None:
+                        # alias simple 'Axis1' est attendu dans ce fast-path, sinon on continue
+                        continue
+                    axis1 = pd.to_numeric(df.loc[keep, ax_col], errors="coerce").astype("float32")
+                    out = pd.DataFrame({"dt": dt.loc[keep].astype("datetime64[ns]").values, "axis1": axis1.values})
+                    epoch_s = detect_epoch_seconds(path, fast_header_idx)
+                    if verbose_info:
+                        print(f"[INFO] {os.path.basename(path)} -> header@{fast_header_idx}, delim='{delim}', fast-path ActiGraph, epoch={epoch_s}s")
+                    return out, epoch_s
+        # sinon, on retombera sur le chemin général ci-dessous
+
+    # ---- Chemin général: header candidates x delimiters ----
     for header_idx in range(min(len(lines_head), max_scan_lines+1)):
         for delim in delims:
             samp = _try_read_csv(path, header_idx, delim, nrows=5)
@@ -189,8 +269,11 @@ def read_actigraph_datatable(path: str, max_scan_lines: int = 200, verbose_info:
 
             ts_col = _guess_timestamp_col(samp)
             d_col, t_col = _guess_date_time_cols(samp)
-            if ts_col is None and (d_col is None or t_col is None):
-                continue
+            # si on a Date+Time, on force l'usage de D+T (ne pas prendre 'Date' pour ts_col)
+            if d_col is not None and t_col is not None:
+                ts_col = None
+            elif ts_col is None:
+                continue  # aucun schéma temporel exploitable
 
             ax_col = _find_axis1_col(samp)
             if ax_col is None:
@@ -218,31 +301,28 @@ def read_actigraph_datatable(path: str, max_scan_lines: int = 200, verbose_info:
                       f"ts_col={ts_col}, date_col={d_col}, time_col={t_col}, axis_col='{ax_col}', epoch={epoch_s}s")
             return out, epoch_s
 
-    # 2) fallback SANS ENTÊTE (données brutes)
+    # ---- Fallback SANS ENTÊTE ----
     for delim in delims:
         samp = _try_read_no_header(path, delim, nrows=50)
         if samp is None or samp.shape[1] < 2:
             continue
-        # nommer temporairement
         samp.columns = [f"col{i}" for i in range(samp.shape[1])]
 
-        # deviner colonnes
-        ts_col = None
-        d_col = None; t_col = None
-        ax_col = None
-
-        # timestamp par parsing
+        ts_col = None; d_col = None; t_col = None
+        # timestamp si présence d'heure
         for c in samp.columns:
-            parsed = pd.to_datetime(samp[c].astype(str), errors="coerce")
+            vals = samp[c].astype(str).head(50)
+            if not vals.str.contains(r":").any():
+                continue
+            parsed = pd.to_datetime(vals, errors="coerce")
             if parsed.notna().mean() >= 0.8 and parsed.notna().sum() >= 5:
                 ts_col = c; break
-        # si pas de ts, chercher date/time séparés
         if ts_col is None:
             for c in samp.columns:
-                if samp[c].astype(str).head(50).apply(lambda x: bool(DATE_VAL_RE.search(x))).mean() >= 0.8:
+                if samp[c].astype(str).head(50).str.contains(DATE_VAL_RE).any():
                     d_col = c; break
             for c in samp.columns:
-                if samp[c].astype(str).head(50).apply(lambda x: bool(TIME_VAL_RE.search(x))).mean() >= 0.8:
+                if samp[c].astype(str).head(50).str.contains(TIME_VAL_RE).any():
                     t_col = c; break
 
         # axis1 “counts-like”
@@ -256,19 +336,16 @@ def read_actigraph_datatable(path: str, max_scan_lines: int = 200, verbose_info:
             score = 0.6*nonneg + 0.4*frac_int
             if score > best_score:
                 best_score, best_c = score, c
-        if best_score >= 0.8:
-            ax_col = best_c
+        ax_col = best_c if best_score >= 0.8 else None
 
         if (ts_col is None and (d_col is None or t_col is None)) or ax_col is None:
             continue
 
-        # lecture complète sans entête
         df = _try_read_no_header(path, delim, nrows=None)
         if df is None:
             continue
         df.columns = [f"col{i}" for i in range(df.shape[1])]
 
-        # construire dt
         if ts_col is not None:
             dt = pd.to_datetime(df[ts_col].astype(str), errors="coerce")
         else:
@@ -279,7 +356,7 @@ def read_actigraph_datatable(path: str, max_scan_lines: int = 200, verbose_info:
 
         axis1 = pd.to_numeric(df.loc[keep, ax_col], errors="coerce").astype("float32")
         out = pd.DataFrame({"dt": dt.loc[keep].astype("datetime64[ns]").values, "axis1": axis1.values})
-        epoch_s = 60  # introuvable sans entête → fallback 60s
+        epoch_s = 60
         if verbose_info:
             print(f"[INFO] {os.path.basename(path)} -> NO-HEADER, delim='{delim}', ts={ts_col}, d={d_col}, t={t_col}, axis={ax_col}, epoch={epoch_s}s")
         return out, epoch_s
