@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ActiGraph DataTable → Non-wear + Intensités (vectorisé + parallèle)
--------------------------------------------------------------------
-- Auto-détection entête "Date, Time, Axis1, ...", parsing datetime (YYYY-MM-DD HH:MM:SS)
-- Lecture Epoch dans l’entête ; conversion des longueurs (min) → échantillons
-- Non-wear algos:
-    * "choi90"     : >=90 min d'inactivité, tolère spikes (<=2 min) si encadrées (>=30 min)
-    * "strict60"   : >=60 min strictes d'inactivité (Troiano zeros)
-    * "tolerant60" : >=60 min avec tolérance de spikes (<=2 min) faibles
-  Implémentations vectorisées via RLE.
-- Intensités (par minute):
-    MODE="counts" (Freedson 60s: SED 0–99, L 100–2019, M 2020–5998, V ≥5999)
-    MODE="mg"     (proxy 1-axe par défaut ; seuils à ajuster)
+ActiGraph-like CSV → Non-wear + Intensités (vectorisé + parallèle)
+------------------------------------------------------------------
+Points clés
+- Lecture robuste (détection entête + séparateur ',', ';', '\t', guillemets, alias colonnes)
+- Schémas temporels acceptés : 'Timestamp' unique ou couple 'Date'+'Time' (alias multilingues)
+- Détection non-wear :
+    * "choi90"     : >=90 min d'inactivité, tolère petits spikes (<=2 min) si flancs >=30 min
+    * "strict60"   : >=60 min strictes d'inactivité (Troiano "zeros" strict)
+    * "tolerant60" : >=60 min avec tolérance spikes (<=2 min) faibles → NHANES (Troiano 2007)
+- Intensités (par minute) :
+    MODE="counts" (Freedson 60 s) : 0–99 séd., 100–2019 légère, 2020–5998 mod., ≥5999 intense
+    MODE="mg"     : seuils proxy 1-axe (adapter selon protocole/capteur)
 - Fenêtre 07:00→23:00
-- Exports: Parquet par fichier, résumés CSV/Parquet, figures DEBUG
+- Sorties : Parquet par fichier (lecture très rapide), résumés CSV/Parquet, figures debug
 
-DÉPENDANCES: pandas numpy pyarrow joblib matplotlib
+Dépendances : pandas numpy pyarrow joblib matplotlib
 """
 
 from __future__ import annotations
-import os, re, glob, math
+import os, re, csv, glob, math
 import numpy as np
 import pandas as pd
 from datetime import time
@@ -29,23 +29,36 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 
 # =========================
-# CONFIG
+# CONFIG UTILISATEUR
 # =========================
-INPUT_DIR   = "data_csv"           # dossier de tes .csv ActiGraph
+INPUT_DIR   = "data_csv"           # dossier contenant les .csv
 OUTPUT_DIR  = "out_accel"
 PARQUET_DIR = os.path.join(OUTPUT_DIR, "parquet_data")
 DEBUG_DIR   = os.path.join(OUTPUT_DIR, "debug_plots")
 
+# Parallélisation
 N_JOBS = max(1, os.cpu_count() - 1)
 
 # Intensités
+# NOTE: si vos fichiers contiennent 'Vector Magnitude' plutôt que Axis1,
+# adaptez les seuils (p.ex. Sasaki) ou remappez vers 'axis1' en connaissance de cause.
 MODE = "counts"  # "counts" (Freedson) ou "mg"
 
-CUTPOINTS_COUNTS = dict(sedentary_max=99, light_max=2019, moderate_max=5998, vigorous_min=5999)
-CUTPOINTS_MG     = dict(sedentary_max=50.0, light_max=100.0, moderate_max=400.0, vigorous_min=400.0)
+CUTPOINTS_COUNTS = dict(
+    sedentary_max=99,
+    light_max=2019,
+    moderate_max=5998,
+    vigorous_min=5999
+)
+CUTPOINTS_MG = dict(
+    sedentary_max=50.0,
+    light_max=100.0,
+    moderate_max=400.0,
+    vigorous_min=400.0
+)
 
-# Non-wear (min → seront converties en #échantillons selon epoch)
-NONWEAR_ALGO = "tolerant60"  # "choi90" | "strict60" | "tolerant60"
+# Non-wear (valeurs en minutes → converties en #échantillons selon l'epoch)
+NONWEAR_ALGO = "tolerant60"  # "choi90" | "strict60" | "tolerant60" (NHANES)
 CHOI_MIN_LEN_MIN   = 90
 CHOI_SPIKE_TOL_MIN = 2
 CHOI_FLANK_MIN     = 30
@@ -62,141 +75,198 @@ SPIKE_THRESH_MG     = 50.0
 KEEP_START = time(7, 0)
 KEEP_END   = time(23, 0)
 
-# DEBUG
+# DEBUG plots
 DEBUG = True
 DEBUG_MAX_PLOTS = 6
+VERBOSE_INFO = False  # passe à True pour logguer l'entête détectée par fichier
 
 # =========================
-# UTILITAIRES LECTURE ACTIGRAPH
+# ALIAS & REGEX POUR LECTURE ROBUSTE
 # =========================
-import csv, re
+AXIS1_ALIASES = [
+    "axis1", "axis_1", "axis 1", "axis1_count", "axis_1_count",
+    "activity", "activity_count", "counts", "count",
+    "vector_magnitude", "vm"
+]
+DATE_ALIASES = ["date", "jour", "datum", "fecha", "data"]
+TIME_ALIASES = ["time", "heure", "zeit", "hora", "ora"]
+TS_ALIASES   = [
+    "timestamp", "datetime", "date_time", "date/time", "time_stamp",
+    "datetime_local", "datetime_utc", "start_time", "date_and_time", "date time"
+]
 
-# Remplace ceci : HEADER_RE + detect_header_index + read_actigraph_datatable
-# par ce bloc complet :
+DATE_VAL_RE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}")
+TIME_VAL_RE = re.compile(r"\d{1,2}:\d{2}(:\d{2})?")
 
-def detect_header_and_delim(path: str, max_lines: int = 200):
-    """
-    Scanne les premières lignes pour trouver la ligne d'entête et le délimiteur.
-    Accepte: ',', ';', '\t' et guillemets. Variantes: ['Date','Time',...] ou ['Timestamp',...].
-    Retour: (header_idx, delimiter, has_timestamp, columns_lower_stripped)
-    """
-    delims = [',', ';', '\t']
-    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-        lines = []
-        for i, line in enumerate(f):
-            if i >= max_lines:
-                break
-            lines.append(line.rstrip('\n'))
-
-    for i, line in enumerate(lines):
-        for d in delims:
-            try:
-                row = next(csv.reader([line], delimiter=d))
-            except Exception:
-                continue
-            cols = [c.strip().strip('"').strip("'").lower().replace(" ", "_") for c in row]
-            if not cols:
-                continue
-            has_axis1 = any(c in ("axis1", "axis_1", "axis1_count", "axis_1_count") for c in cols)
-            has_dt    = ("date" in cols and "time" in cols) or ("timestamp" in cols) or ("jour" in cols and "heure" in cols)
-            if has_axis1 and has_dt:
-                return i, d, ("timestamp" in cols), cols
-    return None, None, False, []
-
-_EPOCH_RE = re.compile(r'Epoch\s*Period.*?(\d{2}):(\d{2}):(\d{2})', re.IGNORECASE)
+_EPOCH_RE = re.compile(r"Epoch\s*Period.*?(\d{2}):(\d{2}):(\d{2})", re.IGNORECASE)
 
 def detect_epoch_seconds(path: str, header_idx: int) -> int:
-    epoch_s = 60  # fallback
+    """Détecte l'epoch (HH:MM:SS) dans les lignes AVANT l'entête, fallback 60 s."""
+    epoch_s = 60
     with open(path, 'r', encoding='utf-8', errors='ignore') as f:
         for i, line in enumerate(f):
             if i >= header_idx:
                 break
             m = _EPOCH_RE.search(line)
             if m:
-                h, mi, s = map(int, m.groups()); epoch_s = h*3600 + mi*60 + s; break
+                h, mi, s = map(int, m.groups())
+                epoch_s = h*3600 + mi*60 + s
+                break
     return max(1, epoch_s)
 
-def _parse_datetime_two_cols(date_s: pd.Series, time_s: pd.Series) -> pd.Series:
-    # Essais rapides (formats les plus fréquents), puis fallback
-    candidates = ["%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S"]
-    dt = None
-    for fmt in candidates:
-        dt = pd.to_datetime(date_s.astype(str) + " " + time_s.astype(str), format=fmt, errors="coerce")
-        if dt.notna().any() and dt.isna().mean() < 0.5:
-            return dt
-    # Fallback heuristique (lent mais robuste)
-    return pd.to_datetime(date_s.astype(str) + " " + time_s.astype(str), errors="coerce", infer_datetime_format=True)
+# =========================
+# HEURISTIQUES TEMPORELLES & AXIS1
+# =========================
+def _guess_timestamp_col(df: pd.DataFrame) -> str | None:
+    # par nom
+    for c in df.columns:
+        lc = c.strip().lower().replace(" ", "_")
+        if lc in TS_ALIASES:
+            return c
+    # sinon, tester le parsing
+    for c in df.columns:
+        s = df[c].astype(str).head(50)
+        if s.isna().all():
+            continue
+        parsed = pd.to_datetime(s, errors="coerce", infer_datetime_format=True)
+        if parsed.notna().mean() >= 0.8 and parsed.notna().sum() >= 5:
+            return c
+    return None
 
-def _parse_datetime_one_col(ts_s: pd.Series) -> pd.Series:
-    candidates = ["%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S"]
-    dt = None
-    for fmt in candidates:
-        dt = pd.to_datetime(ts_s.astype(str), format=fmt, errors="coerce")
-        if dt.notna().any() and dt.isna().mean() < 0.5:
-            return dt
-    return pd.to_datetime(ts_s.astype(str), errors="coerce", infer_datetime_format=True)
+def _guess_date_time_cols(df: pd.DataFrame) -> tuple[str | None, str | None]:
+    date_col = None; time_col = None
+    for c in df.columns:
+        lc = c.strip().lower().replace(" ", "_")
+        if lc in DATE_ALIASES and date_col is None:
+            date_col = c
+        if lc in TIME_ALIASES and time_col is None:
+            time_col = c
+    # si non trouvés, détecter par motif de valeurs
+    if date_col is None:
+        for c in df.columns:
+            s = df[c].astype(str).head(50)
+            if s.apply(lambda x: bool(DATE_VAL_RE.search(x))).mean() >= 0.8:
+                date_col = c; break
+    if time_col is None:
+        for c in df.columns:
+            s = df[c].astype(str).head(50)
+            if s.apply(lambda x: bool(TIME_VAL_RE.search(x))).mean() >= 0.8:
+                time_col = c; break
+    return date_col, time_col
 
-def read_actigraph_datatable(path: str) -> tuple[pd.DataFrame, int]:
-    """
-    Lecture robuste de CSV ActiGraph-like :
-    - détecte header + délimiteur
-    - gère 'Date'+'Time' ou 'Timestamp'
-    - renomme 'axis_1' → 'axis1'
-    Retour: df[['dt','axis1']], epoch_seconds
-    """
-    hidx, delim, has_ts, cols = detect_header_and_delim(path)
-    if hidx is None:
-        raise ValueError(f"Entête compatible introuvable dans {os.path.basename(path)} "
-                         f"(attendu Date+Time ou Timestamp + Axis1 ; délimiteurs , ; \\t).")
+def _build_dt(df: pd.DataFrame, date_col: str | None, time_col: str | None, ts_col: str | None) -> pd.Series:
+    """Construit la série datetime (essais de formats rapides puis fallback heuristique)."""
+    if ts_col is not None:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
+            dt = pd.to_datetime(df[ts_col].astype(str), format=fmt, errors="ignore")
+            if dt.dtype.kind == 'M' and dt.notna().any():
+                return dt
+        return pd.to_datetime(df[ts_col].astype(str), errors="coerce", infer_datetime_format=True)
 
-    epoch_seconds = detect_epoch_seconds(path, hidx)
+    if date_col is not None and time_col is not None:
+        cat = (df[date_col].astype(str) + " " + df[time_col].astype(str))
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%m/%d/%Y %H:%M:%S"):
+            dt = pd.to_datetime(cat, format=fmt, errors="ignore")
+            if dt.dtype.kind == 'M' and dt.notna().any():
+                return dt
+        return pd.to_datetime(cat, errors="coerce", infer_datetime_format=True)
 
-    df = pd.read_csv(path, skiprows=hidx, header=0, delimiter=delim, quoting=csv.QUOTE_MINIMAL, engine="python")
-    df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
-    # Normaliser noms courants
-    ren = {}
-    if "axis_1" in df.columns and "axis1" not in df.columns:
-        ren["axis_1"] = "axis1"
-    if "jour" in df.columns and "date" not in df.columns:
-        ren["jour"] = "date"
-    if "heure" in df.columns and "time" not in df.columns:
-        ren["heure"] = "time"
-    df.rename(columns=ren, inplace=True)
+    return pd.Series(pd.NaT, index=df.index)
 
-    # Trouver axis1
-    axis1_col = None
-    for cand in ("axis1", "axis_1", "axis1_count", "axis_1_count"):
-        if cand in df.columns:
-            axis1_col = cand; break
-    if axis1_col is None:
-        raise ValueError(f"'Axis1' introuvable dans {os.path.basename(path)} (colonnes: {list(df.columns)[:10]}...)")
-
-    # Construire dt
-    if has_ts or "timestamp" in df.columns:
-        dt = _parse_datetime_one_col(df["timestamp"])
-    else:
-        if not (("date" in df.columns) and ("time" in df.columns)):
-            raise ValueError(f"Colonnes 'Date'+'Time' ou 'Timestamp' manquantes dans {os.path.basename(path)}")
-        dt = _parse_datetime_two_cols(df["date"], df["time"])
-
-    keep = ~dt.isna()
-    if not keep.any():
-        raise ValueError(f"Impossible de parser les dates/temps dans {os.path.basename(path)}")
-
-    out = pd.DataFrame({
-        "dt": dt.loc[keep].values,
-        "axis1": pd.to_numeric(df.loc[keep, axis1_col], errors="coerce").astype("float32").values
-    })
-    return out, epoch_seconds
-
-
+def _find_axis1_col(df: pd.DataFrame) -> str | None:
+    # par nom/alias
+    for c in df.columns:
+        lc = c.strip().lower()
+        if lc in AXIS1_ALIASES or lc.replace(" ", "_") in AXIS1_ALIASES:
+            return c
+    # fallback : colonne la plus "counts-like"
+    best_c, best_score = None, -1
+    for c in df.columns:
+        s = pd.to_numeric(df[c], errors="coerce")
+        if s.notna().sum() == 0:
+            continue
+        nonneg = (s.dropna() >= 0).mean()
+        frac_int = ((s.dropna() % 1 == 0).mean()) if s.dropna().size > 0 else 0
+        score = 0.6*nonneg + 0.4*frac_int
+        if score > best_score:
+            best_score, best_c = score, c
+    return best_c if best_score >= 0.8 else None
 
 # =========================
-# RLE & NON-WEAR
+# LECTURE ROBUSTE D'UN CSV
 # =========================
-def _rle(bool_or_int_array: np.ndarray):
+def read_actigraph_datatable(path: str, max_scan_lines: int = 200) -> tuple[pd.DataFrame, int]:
+    """
+    Essaie chaque ligne 0..max_scan_lines comme entête avec délimiteurs [',',';','\\t'].
+    Valide qu'on sait construire 'dt' et trouver 'axis1'. Retourne df[['dt','axis1']], epoch_seconds.
+    """
+    # pré-lecture pour détection d'epoch et de header
+    lines_head = []
+    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+        for i, line in enumerate(f):
+            if i > max_scan_lines: break
+            lines_head.append(line.rstrip("\n"))
+
+    for header_idx in range(min(len(lines_head), max_scan_lines+1)):
+        for delim in [',', ';', '\t']:
+            try:
+                samp = pd.read_csv(
+                    path, skiprows=header_idx, header=0, delimiter=delim,
+                    nrows=5, quoting=csv.QUOTE_MINIMAL, engine="python"
+                )
+            except Exception:
+                continue
+            if samp.shape[1] < 2:
+                continue
+            samp.columns = [c.strip() for c in samp.columns]
+
+            ts_col = _guess_timestamp_col(samp)
+            d_col, t_col = _guess_date_time_cols(samp)
+            if ts_col is None and (d_col is None or t_col is None):
+                continue
+
+            ax_col = _find_axis1_col(samp)
+            if ax_col is None:
+                continue
+
+            # lecture complète avec ce header/delim
+            df = pd.read_csv(
+                path, skiprows=header_idx, header=0, delimiter=delim,
+                quoting=csv.QUOTE_MINIMAL, engine="python", low_memory=False
+            )
+            df.columns = [c.strip() for c in df.columns]
+
+            dt = _build_dt(df, d_col, t_col, ts_col)
+            keep = dt.notna()
+            if keep.sum() == 0:
+                continue
+
+            axis1 = pd.to_numeric(df.loc[keep, ax_col], errors="coerce").astype("float32")
+
+            out = pd.DataFrame({
+                "dt": dt.loc[keep].astype("datetime64[ns]").values,
+                "axis1": axis1.values
+            })
+
+            epoch_s = detect_epoch_seconds(path, header_idx)
+
+            if VERBOSE_INFO:
+                print(f"[INFO] {os.path.basename(path)} -> header@{header_idx}, delim='{delim}', "
+                      f"ts_col={ts_col}, date_col={d_col}, time_col={t_col}, axis_col='{ax_col}', epoch={epoch_s}s")
+
+            return out, epoch_s
+
+    raise ValueError(
+        f"Entête/format non reconnu dans {os.path.basename(path)} "
+        f"(aucune combinaison header+délimiteur n'a permis de trouver datetime et axis1)."
+    )
+
+# =========================
+# OUTILS DÉTECTION NON-WEAR
+# =========================
+def _rle(a: np.ndarray):
     """Run-Length Encoding → (starts, lengths, values)."""
-    a = np.asarray(bool_or_int_array)
+    a = np.asarray(a)
     if a.size == 0:
         return np.array([], dtype=int), np.array([], dtype=int), np.array([], dtype=a.dtype)
     idx = np.flatnonzero(np.r_[True, a[1:] != a[:-1], True])
@@ -215,7 +285,7 @@ def non_wear_choi(ax1: np.ndarray, mode: str,
     starts, lengths, values = _rle(inactive)
     inactive_filled = inactive.copy()
 
-    # tolérance aux spikes actifs courts si bien encadrés
+    # tolérance spikes actifs courts si flanqués de longues phases inactives
     for i in range(1, len(values) - 1):
         if values[i] == 0 and lengths[i] <= spike_tol_samp:
             if values[i-1] == 1 and values[i+1] == 1:
@@ -223,7 +293,6 @@ def non_wear_choi(ax1: np.ndarray, mode: str,
                     s, e = starts[i], starts[i] + lengths[i]
                     inactive_filled[s:e] = True
 
-    # non-wear = runs inactifs >= min_len
     s2, l2, v2 = _rle(inactive_filled)
     nonwear = np.zeros(ax1.size, dtype=bool)
     for s, L, v in zip(s2, l2, v2):
@@ -273,7 +342,7 @@ def non_wear_tolerant(ax1: np.ndarray, mode: str,
     return nonwear
 
 def compute_nonwear(ax1: np.ndarray, mode: str, algo: str, epoch_seconds: int) -> np.ndarray:
-    """Convertit minutes → échantillons selon l’epoch, puis applique l’algo choisi."""
+    """Convertit minutes → échantillons selon epoch, puis applique l'algo choisi."""
     if algo == "choi90":
         return non_wear_choi(
             ax1, mode,
@@ -293,37 +362,45 @@ def compute_nonwear(ax1: np.ndarray, mode: str, algo: str, epoch_seconds: int) -
         raise ValueError("NONWEAR_ALGO inconnu (choisir 'choi90', 'strict60', 'tolerant60').")
 
 # =========================
-# INTENSITÉS & PLOT
+# INTENSITÉS & PLOTTING
 # =========================
 def classify_intensity(ax1: np.ndarray, mode: str) -> np.ndarray:
     """
-    Code par minute:
-        0 = non-wear (posé après coup)
-        1 = sédentaire, 2 = légère, 3 = modérée, 4 = intense
+    Codes :
+        0 = non-wear (posé ensuite), 1 = sédentaire, 2 = légère, 3 = modérée, 4 = intense
     """
     if mode == "counts":
-        bins = np.array([CUTPOINTS_COUNTS["sedentary_max"],
-                         CUTPOINTS_COUNTS["light_max"],
-                         CUTPOINTS_COUNTS["moderate_max"],
-                         CUTPOINTS_COUNTS["vigorous_min"]], dtype=float)
+        bins = np.array([
+            CUTPOINTS_COUNTS["sedentary_max"],
+            CUTPOINTS_COUNTS["light_max"],
+            CUTPOINTS_COUNTS["moderate_max"],
+            CUTPOINTS_COUNTS["vigorous_min"]
+        ], dtype=float)
         x = np.clip(ax1, 0, None)
     elif mode == "mg":
-        bins = np.array([CUTPOINTS_MG["sedentary_max"],
-                         CUTPOINTS_MG["light_max"],
-                         CUTPOINTS_MG["moderate_max"],
-                         CUTPOINTS_MG["vigorous_min"]], dtype=float)
+        bins = np.array([
+            CUTPOINTS_MG["sedentary_max"],
+            CUTPOINTS_MG["light_max"],
+            CUTPOINTS_MG["moderate_max"],
+            CUTPOINTS_MG["vigorous_min"]
+        ], dtype=float)
         x = np.abs(ax1)
     else:
-        raise ValueError("MODE inconnu.")
+        raise ValueError("MODE inconnu. Utiliser 'counts' ou 'mg'.")
     cls = np.digitize(x, bins=bins, right=True).astype(np.uint8)  # 0..3
-    return (cls + 1).astype(np.uint8)
+    return (cls + 1).astype(np.uint8)  # 1..4
 
 def intensity_thresholds(mode: str):
-    return ([CUTPOINTS_COUNTS["sedentary_max"], CUTPOINTS_COUNTS["light_max"],
-             CUTPOINTS_COUNTS["moderate_max"], CUTPOINTS_COUNTS["vigorous_min"]]
-            if mode == "counts"
-            else [CUTPOINTS_MG["sedentary_max"], CUTPOINTS_MG["light_max"],
-                  CUTPOINTS_MG["moderate_max"], CUTPOINTS_MG["vigorous_min"]])
+    if mode == "counts":
+        return [CUTPOINTS_COUNTS["sedentary_max"],
+                CUTPOINTS_COUNTS["light_max"],
+                CUTPOINTS_COUNTS["moderate_max"],
+                CUTPOINTS_COUNTS["vigorous_min"]]
+    else:
+        return [CUTPOINTS_MG["sedentary_max"],
+                CUTPOINTS_MG["light_max"],
+                CUTPOINTS_MG["moderate_max"],
+                CUTPOINTS_MG["vigorous_min"]]
 
 def intensity_color(code: int) -> str:
     return {0: "gray", 1: "#bdbdbd", 2: "#8bc34a", 3: "#ff9800", 4: "#e53935"}[code]
@@ -334,6 +411,7 @@ def plot_debug_day(day_df: pd.DataFrame,
                    mode: str,
                    file_label: str,
                    out_dir: str):
+    """Figure par jour : courbe Axis1, seuils, bandes d'intensité colorées, non-wear grisé."""
     os.makedirs(out_dir, exist_ok=True)
     t = pd.to_datetime(day_df["dt"])
     y = day_df["axis1"].astype(float).to_numpy()
@@ -389,23 +467,83 @@ def plot_debug_day(day_df: pd.DataFrame,
     plt.tight_layout(); plt.savefig(out_path, dpi=150); plt.close(fig)
 
 # =========================
-# PIPELINE FICHIER
+# PIPELINE POUR UN FICHIER
 # =========================
 def process_one_csv(path_csv: str, debug_budget: list[int]) -> pd.DataFrame:
     try:
         df, epoch_s = read_actigraph_datatable(path_csv)
     except Exception as e:
-        # Log propre + on n'arrête pas le parallélisme
         print(f"[WARN] {os.path.basename(path_csv)} ignoré : {e}")
         return pd.DataFrame(columns=[
             "file", "date", "minutes_total_7_23", "minutes_nonwear", "minutes_valid",
             "sedentary_min", "light_min", "moderate_min", "vigorous_min"
         ])
 
-    # (… la suite de ta fonction inchangée …)
+    # Fenêtre 07:00 → 23:00
+    tt = df["dt"].dt.time
+    keep = (tt >= KEEP_START) & (tt <= KEEP_END)
+    df = df.loc[keep, ["dt", "axis1"]].copy()
+    if df.empty:
+        return pd.DataFrame(columns=[
+            "file", "date", "minutes_total_7_23", "minutes_nonwear", "minutes_valid",
+            "sedentary_min", "light_min", "moderate_min", "vigorous_min"
+        ])
+
+    df["date"] = df["dt"].dt.date
+    summaries = []
+    parquet_rows = []
+
+    for day, d in df.groupby("date", sort=True):
+        ax1 = d["axis1"].to_numpy(dtype=np.float32, copy=False)
+
+        # Non-wear (converti selon epoch)
+        nw = compute_nonwear(ax1, MODE, NONWEAR_ALGO, epoch_s)
+
+        # Intensité puis application non-wear
+        intens = classify_intensity(ax1, MODE)
+        intens[nw] = 0  # 0 = non-wear
+
+        counts = np.bincount(intens, minlength=5)
+        nonwear_min = int(counts[0]); sedentary=int(counts[1])
+        light=int(counts[2]); moderate=int(counts[3]); vigorous=int(counts[4])
+
+        total = len(d); valid = total - nonwear_min
+
+        summaries.append({
+            "file": os.path.basename(path_csv),
+            "date": pd.to_datetime(str(day)).date(),
+            "minutes_total_7_23": total,
+            "minutes_nonwear": nonwear_min,
+            "minutes_valid": valid,
+            "sedentary_min": sedentary,
+            "light_min": light,
+            "moderate_min": moderate,
+            "vigorous_min": vigorous,
+        })
+
+        parquet_rows.append(pd.DataFrame({
+            "dt": d["dt"].to_numpy(),
+            "date": np.array([day]*total, dtype="datetime64[D]"),
+            "axis1": ax1,
+            "nonwear": nw,
+            "intensity_code": intens.astype(np.uint8),
+        }))
+
+        # DEBUG : figure (limite globale)
+        if DEBUG and debug_budget[0] < DEBUG_MAX_PLOTS:
+            d_plot = d.copy(); d_plot["date"] = day
+            plot_debug_day(d_plot, intens, nw, MODE, os.path.basename(path_csv), DEBUG_DIR)
+            debug_budget[0] += 1
+
+    per_minute = pd.concat(parquet_rows, ignore_index=True)
+    os.makedirs(PARQUET_DIR, exist_ok=True)
+    outpq = os.path.join(PARQUET_DIR, os.path.splitext(os.path.basename(path_csv))[0] + ".parquet")
+    per_minute.to_parquet(outpq, index=False)
+
+    return pd.DataFrame(summaries)
 
 # =========================
-# MAIN
+# MAIN (parallèle)
 # =========================
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -415,30 +553,35 @@ def main():
     if not csvs:
         raise SystemExit(f"Aucun CSV trouvé dans {INPUT_DIR}")
 
-    debug_budget = [0]
+    debug_budget = [0]  # compteur partagé pour limiter les figures
+
     results = Parallel(n_jobs=N_JOBS, prefer="processes", verbose=10)(
         delayed(process_one_csv)(p, debug_budget) for p in csvs
     )
 
     daily = pd.concat(results, ignore_index=True) if results else pd.DataFrame()
+    if daily.empty:
+        print("Aucun résumé produit (tous fichiers ignorés ?).")
+        return
+
     daily = daily.sort_values(["file", "date"]).reset_index(drop=True)
 
     daily_out_csv = os.path.join(OUTPUT_DIR, "daily_summary.csv")
     daily_out_pq  = os.path.join(OUTPUT_DIR, "daily_summary.parquet")
     daily.to_csv(daily_out_csv, index=False); daily.to_parquet(daily_out_pq, index=False)
 
-    if not daily.empty:
-        agg = (daily.groupby("date", as_index=False)
-                     .agg({"minutes_total_7_23":"sum",
-                           "minutes_nonwear":"sum",
-                           "minutes_valid":"sum",
-                           "sedentary_min":"sum",
-                           "light_min":"sum",
-                           "moderate_min":"sum",
-                           "vigorous_min":"sum"}))
-        agg_out_csv = os.path.join(OUTPUT_DIR, "daily_summary_all_files.csv")
-        agg_out_pq  = os.path.join(OUTPUT_DIR, "daily_summary_all_files.parquet")
-        agg.to_csv(agg_out_csv, index=False); agg.to_parquet(agg_out_pq, index=False)
+    # Agrégat global (toutes sources confondues)
+    agg = (daily.groupby("date", as_index=False)
+                 .agg({"minutes_total_7_23":"sum",
+                       "minutes_nonwear":"sum",
+                       "minutes_valid":"sum",
+                       "sedentary_min":"sum",
+                       "light_min":"sum",
+                       "moderate_min":"sum",
+                       "vigorous_min":"sum"}))
+    agg_out_csv = os.path.join(OUTPUT_DIR, "daily_summary_all_files.csv")
+    agg_out_pq  = os.path.join(OUTPUT_DIR, "daily_summary_all_files.parquet")
+    agg.to_csv(agg_out_csv, index=False); agg.to_parquet(agg_out_pq, index=False)
 
     print(f"OK. Résumés dans {OUTPUT_DIR} ; données minute/minute (Parquet) dans {PARQUET_DIR}")
     if DEBUG:
