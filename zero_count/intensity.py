@@ -1,7 +1,8 @@
 from __future__ import annotations
 import numpy as np
 
-CUTPOINTS_COUNTS = dict(sedentary_max=99, light_max=2019, moderate_max=5998, vigorous_min=5999)
+#CUTPOINTS_COUNTS = dict(sedentary_max=99, light_max=2019, moderate_max=5998, vigorous_min=5999)
+CUTPOINTS_COUNTS = dict(sedentary_max=99, light_max=2295, moderate_max=4011, vigorous_min=4012) #Evenson
 CUTPOINTS_MG     = dict(sedentary_max=50.0, light_max=100.0, moderate_max=400.0, vigorous_min=400.0)
 
 def classify_intensity(ax1: np.ndarray, mode: str) -> np.ndarray:
