@@ -20,7 +20,64 @@ def process_one_csv(path_csv: str,
                     debug_enabled: bool,
                     debug_budget: list[int],
                     verbose_info: bool,
-                    nonwear_params: dict) -> pd.DataFrame:
+                    nonwear_params: dict,
+                    use_parquet_cache: bool) -> pd.DataFrame:
+    base = os.path.splitext(os.path.basename(path_csv))[0]
+    parquet_path = os.path.join(output_parquet_dir, base + ".parquet")
+
+    if use_parquet_cache and os.path.exists(parquet_path):
+        # Recharge les données minute/minute déjà calculées
+        pm = pd.read_parquet(parquet_path)
+
+        # Fenêtre 07:00–23:00
+        tt = pd.to_datetime(pm["dt"]).dt.time
+        keep = (tt >= keep_start) & (tt <= keep_end)
+        pm = pm.loc[keep].copy()
+        if pm.empty:
+            return pd.DataFrame(columns=[
+                "file", "date", "minutes_total_7_23", "minutes_nonwear", "minutes_valid",
+                "sedentary_min", "light_min", "moderate_min", "vigorous_min"
+            ])
+
+        pm["date"] = pd.to_datetime(pm["dt"]).dt.date
+
+        summaries = []
+        for day, d in pm.groupby("date", sort=True):
+            # On utilise directement les colonnes stockées
+            total = len(d)
+            nonwear_min = int(d["nonwear"].astype(bool).sum())
+            valid = total - nonwear_min
+
+            # intensity_code: 0=non-wear, 1..4 = intensités
+            counts = np.bincount(d["intensity_code"].astype(np.int16), minlength=5)
+            sedentary = int(counts[1]);
+            light = int(counts[2]);
+            moderate = int(counts[3]);
+            vigorous = int(counts[4])
+
+            summaries.append({
+                "file": os.path.basename(path_csv),
+                "date": pd.to_datetime(str(day)).date(),
+                "minutes_total_7_23": total,
+                "minutes_nonwear": nonwear_min,
+                "minutes_valid": valid,
+                "sedentary_min": sedentary,
+                "light_min": light,
+                "moderate_min": moderate,
+                "vigorous_min": vigorous,
+            })
+
+            # (optionnel) DEBUG: replot sans recalcul
+            # if debug_enabled and debug_budget[0] < debug_budget[1]:
+            #     from .plotting import plot_debug_day
+            #     plot_debug_day(d[["dt","axis1"]].assign(date=day),
+            #                    d["intensity_code"].to_numpy(), d["nonwear"].to_numpy(),
+            #                    mode, os.path.basename(path_csv), debug_dir)
+            #     debug_budget[0] += 1
+
+        return pd.DataFrame(summaries)
+
+
     try:
         df, epoch_s = read_actigraph_datatable(path_csv, verbose_info=verbose_info)
     except Exception as e:
@@ -100,7 +157,8 @@ def run_batch(input_dir: str,
               debug_enabled: bool,
               debug_max_plots: int,
               verbose_info: bool,
-              nonwear_params: dict):
+              nonwear_params: dict,
+              use_parquet_cache: bool):
     parquet_dir = os.path.join(output_dir, "parquet_data")
     debug_dir   = os.path.join(output_dir, "debug_plots")
     os.makedirs(output_dir, exist_ok=True)
@@ -115,7 +173,8 @@ def run_batch(input_dir: str,
     results = Parallel(n_jobs=n_jobs, prefer="processes", verbose=10)(
         delayed(process_one_csv)(
             p, mode, nonwear_algo, parquet_dir, debug_dir, keep_start, keep_end,
-            debug_enabled, debug_budget, verbose_info, nonwear_params
+            debug_enabled, debug_budget, verbose_info, nonwear_params,
+            use_parquet_cache
         )
         for p in csvs
     )

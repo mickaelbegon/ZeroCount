@@ -28,6 +28,11 @@ NONWEAR_PARAMS = dict(  # minutes (converties selon l'epoch détecté)
 KEEP_START = time(7, 0)
 KEEP_END   = time(23, 0)
 
+
+USE_PARQUET_CACHE = True  # <— ajoute ce flag
+
+
+
 # DEBUG
 DEBUG_ENABLED  = True
 DEBUG_MAX_PLOTS = 6
@@ -45,5 +50,6 @@ if __name__ == "__main__":
         debug_enabled=DEBUG_ENABLED,
         debug_max_plots=DEBUG_MAX_PLOTS,
         verbose_info=VERBOSE_INFO,
-        nonwear_params=NONWEAR_PARAMS
+        nonwear_params=NONWEAR_PARAMS,
+        use_parquet_cache=USE_PARQUET_CACHE,  # <— passe le flag
     )
