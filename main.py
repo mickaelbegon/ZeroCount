@@ -29,7 +29,7 @@ KEEP_START = time(7, 0)
 KEEP_END   = time(23, 0)
 
 
-USE_PARQUET_CACHE = False  # <— ajoute ce flag
+USE_PARQUET_CACHE = True  # <— ajoute ce flag
 
 
 
