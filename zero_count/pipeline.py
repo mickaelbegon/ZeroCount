@@ -50,10 +50,15 @@ def process_one_csv(path_csv: str,
 
             # intensity_code: 0=non-wear, 1..4 = intensités
             counts = np.bincount(d["intensity_code"].astype(np.int16), minlength=5)
-            sedentary = int(counts[1]);
-            light = int(counts[2]);
-            moderate = int(counts[3]);
+            sedentary = int(counts[1])
+            light = int(counts[2])
+            moderate = int(counts[3])
             vigorous = int(counts[4])
+
+            # après avoir filtré 07–23h dans le DataFrame per-minute 'pm'
+            valid_mask = ~pm["nonwear"].astype(bool)
+            avg_counts_valid = float(pm.loc[valid_mask, "axis1"].mean()) if valid_mask.any() else np.nan
+
 
             summaries.append({
                 "file": os.path.basename(path_csv),
@@ -65,6 +70,7 @@ def process_one_csv(path_csv: str,
                 "light_min": light,
                 "moderate_min": moderate,
                 "vigorous_min": vigorous,
+                "avg_counts_valid": avg_counts_valid,
             })
 
             # (optionnel) DEBUG: replot sans recalcul
@@ -115,6 +121,11 @@ def process_one_csv(path_csv: str,
         total = len(d); nonwear_min=int(counts[0]); valid = total - nonwear_min
         sedentary=int(counts[1]); light=int(counts[2]); moderate=int(counts[3]); vigorous=int(counts[4])
 
+        if valid > 0:
+            avg_counts_valid = float(np.nanmean(ax1[~nw]))
+        else:
+            avg_counts_valid = np.nan
+
         summaries.append({
             "file": os.path.basename(path_csv),
             "date": pd.to_datetime(str(day)).date(),
@@ -125,6 +136,7 @@ def process_one_csv(path_csv: str,
             "light_min": light,
             "moderate_min": moderate,
             "vigorous_min": vigorous,
+            "avg_counts_valid": avg_counts_valid,
         })
 
         parquet_rows.append(pd.DataFrame({
@@ -189,7 +201,8 @@ def run_batch(input_dir: str,
     daily_out_pq  = os.path.join(output_dir, "daily_summary.parquet")
     daily.to_csv(daily_out_csv, index=False); daily.to_parquet(daily_out_pq, index=False)
 
-    agg = (daily.groupby("date", as_index=False)
+    # Agrégat global (tous fichiers confondus) — somme des minutes + moyenne pondérée des counts valides
+    sums = (daily.groupby("date", as_index=False)
                  .agg({"minutes_total_7_23":"sum",
                        "minutes_nonwear":"sum",
                        "minutes_valid":"sum",
@@ -197,6 +210,15 @@ def run_batch(input_dir: str,
                        "light_min":"sum",
                        "moderate_min":"sum",
                        "vigorous_min":"sum"}))
+
+    # moyenne pondérée par les minutes valides
+    w = daily.groupby("date")["minutes_valid"].sum()
+    num = (daily.assign(_wprod=daily["avg_counts_valid"] * daily["minutes_valid"])
+                 .groupby("date")["_wprod"].sum())
+    avg_counts_valid_weighted = (num / w).rename("avg_counts_valid")
+
+    agg = sums.merge(avg_counts_valid_weighted.reset_index(), on="date", how="left")
+
     agg_out_csv = os.path.join(output_dir, "daily_summary_all_files.csv")
     agg_out_pq  = os.path.join(output_dir, "daily_summary_all_files.parquet")
     agg.to_csv(agg_out_csv, index=False); agg.to_parquet(agg_out_pq, index=False)
