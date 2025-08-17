@@ -201,7 +201,8 @@ def run_batch(input_dir: str,
     daily_out_pq  = os.path.join(output_dir, "daily_summary.parquet")
     daily.to_csv(daily_out_csv, index=False); daily.to_parquet(daily_out_pq, index=False)
 
-    # Agrégat global (tous fichiers confondus) — somme des minutes + moyenne pondérée des counts valides
+    # Agrégat global (tous fichiers confondus)
+    # Agrégat global (tous fichiers confondus) — sommes + moyenne pondérée des counts valides
     sums = (daily.groupby("date", as_index=False)
                  .agg({"minutes_total_7_23":"sum",
                        "minutes_nonwear":"sum",
@@ -211,13 +212,25 @@ def run_batch(input_dir: str,
                        "moderate_min":"sum",
                        "vigorous_min":"sum"}))
 
-    # moyenne pondérée par les minutes valides
-    w = daily.groupby("date")["minutes_valid"].sum()
+    # num = Σ(avg_counts_valid_jour * minutes_valid_jour) ; w = Σ minutes_valid_jour
     num = (daily.assign(_wprod=daily["avg_counts_valid"] * daily["minutes_valid"])
-                 .groupby("date")["_wprod"].sum())
-    avg_counts_valid_weighted = (num / w).rename("avg_counts_valid")
+                 .groupby("date")["_wprod"]
+                 .sum(min_count=1))
+    w   = (daily.groupby("date")["minutes_valid"]
+                 .sum(min_count=1))
 
-    agg = sums.merge(avg_counts_valid_weighted.reset_index(), on="date", how="left")
+    # Division 100% sûre via NumPy (NaN si w<=0 ou w NaN)
+    dfw = pd.DataFrame({"num": num.astype(float), "w": w.astype(float)})
+    w_arr   = dfw["w"].to_numpy(dtype="float64")
+    num_arr = dfw["num"].to_numpy(dtype="float64")
+    avg_arr = np.divide(
+        num_arr, w_arr,
+        out=np.full_like(w_arr, np.nan, dtype="float64"),
+        where=(w_arr > 0)
+    )
+    avg_series = pd.Series(avg_arr, index=dfw.index, name="avg_counts_valid")
+
+    agg = sums.merge(avg_series.reset_index(), on="date", how="left")
 
     agg_out_csv = os.path.join(output_dir, "daily_summary_all_files.csv")
     agg_out_pq  = os.path.join(output_dir, "daily_summary_all_files.parquet")
