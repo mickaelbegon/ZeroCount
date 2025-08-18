@@ -108,8 +108,8 @@ def compute_visit_report(df: pd.DataFrame, visit_suffix: str) -> pd.DataFrame:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", "-i", default="daily_summary.csv",
-                    help="Chemin vers daily_summary.csv (par défaut: ./daily_summary.csv)")
+    ap.add_argument("--input", "-i", default="./out_accel/daily_summary.csv",
+                    help="Chemin vers daily_summary.csv (par défaut: ./out_accel/daily_summary.csv)")
     ap.add_argument("--outdir", "-o", default=".",
                     help="Dossier de sortie pour les CSV générés (par défaut: .)")
     args = ap.parse_args()
