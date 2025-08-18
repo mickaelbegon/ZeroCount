@@ -17,6 +17,13 @@ from tkinter import ttk, filedialog, messagebox
 from datetime import time
 import numpy as np
 
+import glob
+import re
+import queue
+import sys
+import time as ptime
+
+
 from zero_count.pipeline import run_batch
 from zero_count.intensity import Cutpoints, DEFAULT_COUNTS
 
@@ -147,7 +154,10 @@ class App(tk.Tk):
 
         btns = ttk.Frame(self)
         btns.pack(fill="x", **pad)
-        ttk.Button(btns, text="Lancer", command=self.launch).pack(side="left")
+
+        self.btn_launch = ttk.Button(btns, text="Lancer", command=self.launch)
+        self.btn_launch.pack(side="left")
+
         ttk.Button(btns, text="Quitter", command=self.destroy).pack(side="right")
 
     # Callbacks
@@ -174,9 +184,138 @@ class App(tk.Tk):
             self.var_vig.set(cp.vigorous_min)
 
     def log(self, msg: str):
-        self.txt.insert("end", msg + "\n")
-        self.txt.see("end")
-        self.update_idletasks()
+        def _append():
+            self.txt.insert("end", msg + "\n")
+            self.txt.see("end")
+        self.after(0, _append)
+
+
+    def _fmt_secs(self, s):
+        if s is None or s != s:
+            return "—"
+        s = int(s)
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        if h > 0:
+            return f"{h}h {m}m {sec}s"
+        if m > 0:
+            return f"{m}m {sec}s"
+        return f"{sec}s"
+
+    def _open_progress_window(self, total: int):
+        # petite fenêtre dédiée
+        self.prog_win = tk.Toplevel(self)
+        self.prog_win.title("Progression")
+        self.prog_win.geometry("360x180")
+        self.prog_win.resizable(False, False)
+        self.prog_win.transient(self)
+
+        frm = ttk.Frame(self.prog_win, padding=8)
+        frm.pack(fill="both", expand=True)
+
+        self.pb = ttk.Progressbar(frm, orient="horizontal", mode="determinate", length=320)
+        self.pb.pack(pady=6)
+
+        self.lbl_counts_var  = tk.StringVar(value=f"0/{max(total,1)} fichiers")
+        self.lbl_elapsed_var = tk.StringVar(value="Écoulé: 0s")
+        self.lbl_eta_var     = tk.StringVar(value="Restant estimé: —")
+        self.lbl_last_var    = tk.StringVar(value="")
+        self.lbl_status_var  = tk.StringVar(value="En cours…")
+
+        ttk.Label(frm, textvariable=self.lbl_counts_var).pack(anchor="w")
+        ttk.Label(frm, textvariable=self.lbl_elapsed_var).pack(anchor="w")
+        ttk.Label(frm, textvariable=self.lbl_eta_var).pack(anchor="w")
+        ttk.Label(frm, text="Dernier fichier:").pack(anchor="w")
+        ttk.Label(frm, textvariable=self.lbl_last_var, foreground="#555").pack(anchor="w")
+        ttk.Label(frm, textvariable=self.lbl_status_var).pack(anchor="w")
+
+        # init counters
+        self.progress_done = 0
+        self.progress_total = max(total, 1)
+        self.ignored = 0
+        self.last_file = ""
+
+        self.pb["maximum"] = self.progress_total
+        self.pb["value"] = 0
+
+    def _refresh_progress_gui(self):
+        if not hasattr(self, "prog_win") or not self.prog_win.winfo_exists():
+            return
+        done = self.progress_done + self.ignored
+        total = max(self.progress_total, 1)
+        elapsed = ptime.perf_counter() - getattr(self, "t0", ptime.perf_counter())
+        eta = ( (total - done) * (elapsed / done) ) if done > 0 else float("nan")
+
+        self.pb["maximum"] = total
+        self.pb["value"] = min(done, total)
+        self.lbl_counts_var.set(f"{done}/{total} fichiers")
+        self.lbl_elapsed_var.set(f"Écoulé: {self._fmt_secs(elapsed)}")
+        self.lbl_eta_var.set(f"Restant estimé: {self._fmt_secs(eta) if eta == eta else '—'}")
+        if self.last_file:
+            self.lbl_last_var.set(self.last_file)
+
+    def _parse_and_update_progress(self, line: str):
+        # Compte des fichiers ignorés + dernier nom de fichier vu
+        if ".csv" in line:
+            mfile = re.search(r"([A-Za-z0-9_\-]+\.csv)", line)
+            if mfile:
+                self.last_file = mfile.group(1)
+        if "ignoré" in line:
+            self.ignored += 1
+
+        # Deux formats possibles pour joblib:
+        # 1) "Done   X out of   Y | elapsed: ..."
+        m = re.search(r"Done\s+(\d+)\s+out of\s+(\d+)", line)
+        if m:
+            self.progress_done = int(m.group(1))
+            self.progress_total = int(m.group(2))
+            self._refresh_progress_gui()
+            return
+
+        # 2) "Done  XXX tasks | elapsed: ..."
+        m = re.search(r"Done\s+(\d+)\s+tasks", line)
+        if m:
+            self.progress_done = int(m.group(1))
+            self._refresh_progress_gui()
+            return
+
+    def _poll_logs(self):
+        # vide la file de logs/STDOUT et met à jour la progression
+        try:
+            while True:
+                s = self._q.get_nowait()
+                for line in s.splitlines():
+                    self.log(line)
+                    self._parse_and_update_progress(line)
+        except queue.Empty:
+            pass
+        # replanifie tant que le worker tourne
+        if getattr(self, "worker_thread", None) and self.worker_thread.is_alive():
+            self.after(120, self._poll_logs)
+
+    def _check_worker(self):
+        if getattr(self, "worker_thread", None) and self.worker_thread.is_alive():
+            self.after(300, self._check_worker)
+        else:
+            self._cleanup_after_run()
+
+    def _cleanup_after_run(self):
+        # restaure stdout/stderr
+        if hasattr(self, "_stdout_old"):
+            try:
+                sys.stdout = self._stdout_old
+                sys.stderr = self._stderr_old
+            except Exception:
+                pass
+        self._refresh_progress_gui()
+        if hasattr(self, "btn_launch"):
+            self.btn_launch.config(state="normal")
+        if hasattr(self, "lbl_status_var"):
+            self.lbl_status_var.set("Terminé.")
+        if hasattr(self, "prog_win") and self.prog_win.winfo_exists():
+            # auto-fermeture légère
+            self.prog_win.after(1500, self.prog_win.destroy)
+
 
     def launch(self):
         try:
@@ -192,6 +331,30 @@ class App(tk.Tk):
             if tstart >= tend:
                 messagebox.showerror("Erreur", "Heure début doit être < heure fin.")
                 return
+
+            # Disable launch button
+            if hasattr(self, "btn_launch"):
+                self.btn_launch.config(state="disabled")
+
+            # Nombre total de CSV à traiter (pour la progression)
+            try:
+                total = len(glob.glob(os.path.join(inp, "*.csv")))
+            except Exception:
+                total = 1
+            self._open_progress_window(total)
+            self.t0 = ptime.perf_counter()
+
+            # file de logs + redirection stdout/stderr (capturer [Parallel])
+            self._q = queue.Queue()
+            self._stdout_old, self._stderr_old = sys.stdout, sys.stderr
+            class _QueueWriter:
+                def __init__(self, q): self.q = q
+                def write(self, s):
+                    if s: self.q.put(s)
+                def flush(self): pass
+            sys.stdout = sys.stderr = _QueueWriter(self._q)
+
+
 
             cutpoints = Cutpoints(
                 sedentary_max=float(self.var_sed.get()),
@@ -223,19 +386,22 @@ class App(tk.Tk):
                 cutpoints=cutpoints,
                 use_parquet_cache=bool(self.var_cache.get()),
             )
-            threading.Thread(target=self.run_pipeline, args=(args,), daemon=True).start()
+
+            self.worker_thread = threading.Thread(target=self.run_pipeline, args=(args,), daemon=True)
+            self.worker_thread.start()
+            # Démarre le polling des logs et la surveillance du thread
+            self._poll_logs()
+            self._check_worker()
 
         except Exception as e:
             messagebox.showerror("Erreur", str(e))
 
     def run_pipeline(self, args: dict):
-        self.log("[INFO] Démarrage du pipeline…")
-        for k, v in args.items():
-            if k in ("nonwear_params", "cutpoints"):
-                self.log(f"  {k} = {v}")
-            else:
-                self.log(f"  {k} = {v}")
+
         try:
+            self.log("[INFO] Démarrage du pipeline…")
+            for k, v in args.items():
+                self.log(f"  {k} = {v}")
             run_batch(**args)
             self.log("[OK] Terminé.")
             messagebox.showinfo("Terminé", "Pipeline terminé avec succès.")
