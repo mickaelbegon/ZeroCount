@@ -2,11 +2,16 @@ name: accel-env
 channels:
   - conda-forge
   - defaults
-channel_priority: strict
+
 dependencies:
   - python=3.11
-  - pandas
-  - numpy
-  - pyarrow
-  - joblib
-  - matplotlib
+  - numpy>=1.24
+  - pandas>=2.2
+  - joblib>=1.4
+  - pyarrow>=14         # I/O Parquet
+  - matplotlib>=3.8     # tracés + backend TkAgg
+  - tk                  # Tcl/Tk pour Tkinter (GUI)
+  - python-dateutil     # déjà dépendance de pandas, explicitée par clarté
+  - pip
+  # - python.app        # (macOS) utile si tu veux lancer une app GUI hors terminal; optionnel
+  # - fastparquet       # (optionnel) backend Parquet alternatif si besoin
